@@ -527,6 +527,10 @@ function vmOptions(id: string, dir: string, endpoint: string, bucket: string, so
 					region: "us-east-1",
 					metadataPath: join(dir, "fs.sqlite"),
 					chunkSize: 256 * 1024,
+					// Files the API creates belong to the guest user, as on agentOS's
+					// default root; the plugin otherwise makes them root's.
+					uid: 1000,
+					gid: 1000,
 					credentials: { accessKeyId: "loopback", secretAccessKey: "loopback" },
 				},
 			},

@@ -30,7 +30,7 @@ Every route except `/health` needs `Authorization: Bearer $AGENTOS_API_TOKEN`.
 | `GET` / `DELETE /vms/:id` | Show or delete a VM. |
 | `GET /gc?dryRun=1` | Report or delete unreferenced blocks. |
 
-A VM is created on first use. Responses include the saved generation `gen` only with `?durable=1`, since otherwise the save is still running. A command's timeout is capped at the time left in the request minus 60 seconds, so the run can persist before the function's 800-second limit. Streaming exec reports failures as an `{"error"}` line after a `200`, because the response has already started.
+A VM is created on first use. Disconnecting stops the request's command. A command agentOS refuses to start, such as one over its 1 MiB argument limit, returns `outcome: "failed"` with the reason in `error.message` and no `exitCode`. Known upstream agentOS bugs: process substitution (`< <(...)`) and `stdin` over 64 KiB fail with EAGAIN after 30 seconds. Responses include the saved generation `gen` only with `?durable=1`, since otherwise the save is still running. A command's timeout is capped at the time left in the request minus 60 seconds, so the run can persist before the function's 800-second limit. Streaming exec reports failures as an `{"error"}` line after a `200`, because the response has already started.
 
 ```bash
 curl -X POST https://agentos-vercel.vercel.app/vms/demo/exec \

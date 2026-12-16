@@ -51,8 +51,8 @@ async function handle(request: Request): Promise<Response> {
 	if (action === "exec" && request.method === "POST") {
 		const body = (await request.json()) as ExecBody;
 		if (typeof body.command !== "string") return json({ error: "command must be a string" }, 400);
-		if (body.stream) return streamExec(id, body, deadline, durable);
-		const run = await withVm(id, deadline, (vm, budget) => exec(vm, body, budget), { durable });
+		if (body.stream) return streamExec(id, body, deadline, durable, request.signal);
+		const run = await withVm(id, deadline, (vm, budget) => exec(vm, body, budget, request.signal), { durable });
 		return json({ id, ...(await saved(run, durable)), timings: run.timings, ...run.result });
 	}
 	if (action === "js" && request.method === "POST") {
@@ -61,6 +61,7 @@ async function handle(request: Request): Promise<Response> {
 		const run = await withVm(id, deadline, (vm, budget) =>
 			vm.javascript.execute(body.source as string, {
 				timeoutMs: Math.min(body.timeoutMs ?? budget, budget),
+				signal: request.signal,
 				output: { capture: "all" },
 			}),
 			{ durable },
@@ -118,6 +119,8 @@ function exec(
 	vm: AgentOs,
 	body: ExecBody,
 	budget: number,
+	// Stops the command when the client disconnects.
+	signal: AbortSignal,
 	onStdout?: (c: Uint8Array) => void,
 	onStderr?: (c: Uint8Array) => void,
 ) {
@@ -126,6 +129,7 @@ function exec(
 		env: body.env,
 		stdin: body.stdin,
 		timeoutMs: Math.min(body.timeoutMs ?? budget, budget),
+		signal,
 		onStdout,
 		onStderr,
 		output: { capture: onStdout ? "none" : "all" },
@@ -134,7 +138,7 @@ function exec(
 
 // Newline-delimited JSON: {"stdout": "..."} and {"stderr": "..."} lines as
 // output arrives, then one {"exit": {...}} or {"error": "..."} line.
-function streamExec(id: string, body: ExecBody, deadline: number, durable: boolean): Response {
+function streamExec(id: string, body: ExecBody, deadline: number, durable: boolean, signal: AbortSignal): Response {
 	const encoder = new TextEncoder();
 	const decoder = { stdout: new TextDecoder(), stderr: new TextDecoder() };
 	const stream = new ReadableStream<Uint8Array>({
@@ -146,6 +150,7 @@ function streamExec(id: string, body: ExecBody, deadline: number, durable: boole
 						vm,
 						body,
 						budget,
+						signal,
 						(c) => send({ stdout: decoder.stdout.decode(c, { stream: true }) }),
 						(c) => send({ stderr: decoder.stderr.decode(c, { stream: true }) }),
 					),
