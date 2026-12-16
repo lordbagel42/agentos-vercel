@@ -152,11 +152,15 @@ export class BlockStore {
 	}
 }
 
+// New blocks of one live VM. A run's blocks collect in `pending`. At the end
+// of the run `seal()` hands them to that run's save as a batch, and they stay
+// readable from `uploading` until they are in Blob and the local cache, while
+// the next run already writes into a fresh `pending`.
 export class Session {
-	private readonly pending = new Map<string, Buffer>();
+	private pending = new Map<string, Buffer>();
 	private pendingBytes = 0;
-	private flushing: Promise<unknown> = Promise.resolve();
-	private earlyFlush = false;
+	private readonly uploading = new Map<string, Buffer>();
+	private early: { batch: Map<string, Buffer>; upload: Promise<void> }[] = [];
 
 	constructor(
 		private readonly store: BlockStore,
@@ -164,36 +168,33 @@ export class Session {
 	) {}
 
 	async read(key: string): Promise<Buffer | null> {
-		return this.pending.get(key) ?? this.store.readPublished(key);
+		return this.pending.get(key) ?? this.uploading.get(key) ?? this.store.readPublished(key);
 	}
 
-	// Only blocks written in this run count as existing. Answering from Blob
-	// would cost a round trip on every write, and answering from the shared
-	// cache could resurrect a block that garbage collection is about to
-	// delete. Re-uploading identical content is cheap and refreshes its
-	// upload time, which is what GC's grace period keys on.
+	// Only blocks this VM wrote since it went live count as existing. Answering
+	// from Blob would cost a round trip on every write, and answering from the
+	// shared cache could resurrect a block that garbage collection deleted.
 	async exists(key: string): Promise<boolean> {
-		return this.pending.has(key);
+		return this.pending.has(key) || this.uploading.has(key);
 	}
 
 	async write(key: string, data: Buffer): Promise<void> {
 		if (this.pending.has(key)) return;
 		this.pending.set(key, data);
 		this.pendingBytes += data.length;
-		// Upload in the background: the sidecar's PUT must not wait for it. A
-		// failed upload stays pending and the final flush retries it.
-		if (this.pendingBytes > PENDING_LIMIT_BYTES && !this.earlyFlush) {
-			this.earlyFlush = true;
-			this.flush()
-				.catch((error) => console.error("[block-store] early flush:", (error as Error).message))
-				.finally(() => {
-					this.earlyFlush = false;
-				});
+		// Upload in the background once a run holds too much in memory; the
+		// sidecar's PUT must not wait for it. The run's save waits for it.
+		if (this.pendingBytes > PENDING_LIMIT_BYTES) {
+			const batch = this.take();
+			const upload = this.upload(batch);
+			// Failures surface when the save retries this batch.
+			upload.catch(() => {});
+			this.early.push({ batch, upload });
 		}
 	}
 
-	// Free blocks this session created. Blocks already in Blob stay: an earlier
-	// published generation may still reference them.
+	// Free blocks the current run created. Blocks already handed to a save
+	// stay: the snapshot being saved may reference them.
 	async delete(keys: string[]): Promise<void> {
 		for (const key of keys) {
 			const data = this.pending.get(key);
@@ -203,22 +204,36 @@ export class Session {
 		}
 	}
 
-	// Upload every surviving block, then keep it in the shared cache. Flushes
-	// run one after another, so the final flush also waits for early ones.
-	flush(): Promise<number> {
-		const run = this.flushing.catch(() => {}).then(() => this.upload());
-		this.flushing = run;
-		return run;
+	// End the current run: returns a promise that uploads its blocks, including
+	// any it started uploading early.
+	seal(): () => Promise<void> {
+		const batch = this.take();
+		const early = this.early;
+		this.early = [];
+		// Each call (one per save attempt) retries batches that failed.
+		let current = this.upload(batch);
+		current.catch(() => {});
+		return async () => {
+			current = current.catch(() => this.upload(batch));
+			await Promise.all([...early.map((e) => (e.upload = e.upload.catch(() => this.upload(e.batch)))), current]);
+		};
 	}
 
-	private async upload(): Promise<number> {
-		const keys = [...this.pending.keys()];
+	private take(): Map<string, Buffer> {
+		const batch = this.pending;
+		this.pending = new Map();
+		this.pendingBytes = 0;
+		for (const [key, data] of batch) this.uploading.set(key, data);
+		return batch;
+	}
+
+	private async upload(batch: Map<string, Buffer>): Promise<void> {
+		const keys = [...batch.keys()];
 		let next = 0;
 		const worker = async () => {
 			while (next < keys.length) {
 				const key = keys[next++];
-				const data = this.pending.get(key);
-				if (!data) continue;
+				const data = batch.get(key) as Buffer;
 				await put(key, data, {
 					access: "private",
 					addRandomSuffix: false,
@@ -226,16 +241,17 @@ export class Session {
 					contentType: "application/octet-stream",
 				});
 				await this.store.cache(key, data);
-				if (this.pending.delete(key)) this.pendingBytes -= data.length;
+				if (this.uploading.get(key) === data) this.uploading.delete(key);
 			}
 		};
 		await Promise.all(Array.from({ length: UPLOAD_CONCURRENCY }, worker));
-		return keys.length;
 	}
 
 	discard(): void {
 		this.pending.clear();
 		this.pendingBytes = 0;
+		this.uploading.clear();
+		this.early = [];
 	}
 }
 

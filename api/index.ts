@@ -4,8 +4,9 @@ import { collectGarbage } from "../lib/gc.js";
 import { boot, FUNCTION_LIMIT_MS, withVm } from "../lib/runtime.js";
 import { destroy, readHead, validateVmId, VmBusyError } from "../lib/vm-store.js";
 
-// HTTP API for durable agentOS VMs. Every VM request leases the VM, restores
-// it from Vercel Blob, runs one operation, and puts the VM back to sleep.
+// HTTP API for durable agentOS VMs. Every VM request leases the VM, runs one
+// operation in it, and saves it to Vercel Blob. VMs stay running on the
+// instance between requests, so a warm request costs one Blob write.
 //
 //   GET    /vms/:id                  status
 //   POST   /vms/:id/exec             {command, cwd?, env?, stdin?, timeoutMs?, stream?}
@@ -19,6 +20,9 @@ import { destroy, readHead, validateVmId, VmBusyError } from "../lib/vm-store.js
 
 async function handle(request: Request): Promise<Response> {
 	const deadline = Date.now() + FUNCTION_LIMIT_MS;
+	// By default a response returns as soon as the operation finishes, and the
+	// VM is saved to Blob right after; ?durable=1 waits for the save.
+	const durable = new URL(request.url).searchParams.get("durable") === "1";
 	const url = new URL(request.url);
 	const path = url.pathname.replace(/^\/api(?=\/|$)/, "") || "/";
 	if (path === "/" || path === "/health") {
@@ -47,9 +51,9 @@ async function handle(request: Request): Promise<Response> {
 	if (action === "exec" && request.method === "POST") {
 		const body = (await request.json()) as ExecBody;
 		if (typeof body.command !== "string") return json({ error: "command must be a string" }, 400);
-		if (body.stream) return streamExec(id, body, deadline);
-		const run = await withVm(id, deadline, (vm, budget) => exec(vm, body, budget));
-		return json({ id, gen: run.head.gen, timings: run.timings, ...run.result });
+		if (body.stream) return streamExec(id, body, deadline, durable);
+		const run = await withVm(id, deadline, (vm, budget) => exec(vm, body, budget), { durable });
+		return json({ id, ...(await saved(run, durable)), timings: run.timings, ...run.result });
 	}
 	if (action === "js" && request.method === "POST") {
 		const body = (await request.json()) as { source?: string; timeoutMs?: number };
@@ -59,8 +63,9 @@ async function handle(request: Request): Promise<Response> {
 				timeoutMs: Math.min(body.timeoutMs ?? budget, budget),
 				output: { capture: "all" },
 			}),
+			{ durable },
 		);
-		return json({ id, gen: run.head.gen, timings: run.timings, ...run.result });
+		return json({ id, ...(await saved(run, durable)), timings: run.timings, ...run.result });
 	}
 	if (action === "files" && request.method === "GET") {
 		const run = await withVm(id, deadline, async (vm) => {
@@ -69,7 +74,7 @@ async function handle(request: Request): Promise<Response> {
 			} catch (error) {
 				return error as Error;
 			}
-		});
+		}, { durable });
 		if (run.result instanceof Error) return json({ error: run.result.message }, 404);
 		return new Response(run.result as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream" } });
 	}
@@ -79,8 +84,8 @@ async function handle(request: Request): Promise<Response> {
 			const parent = guestPath.slice(0, guestPath.lastIndexOf("/")) || "/";
 			await vm.filesystem.mkdir(parent, { recursive: true });
 			await vm.filesystem.writeFile(guestPath, data);
-		});
-		return json({ id, gen: run.head.gen, path: guestPath, bytes: data.length, timings: run.timings });
+		}, { durable });
+		return json({ id, ...(await saved(run, durable)), path: guestPath, bytes: data.length, timings: run.timings });
 	}
 	if (action === "software" && request.method === "PUT") {
 		const body = (await request.json()) as { packages?: unknown };
@@ -88,12 +93,12 @@ async function handle(request: Request): Promise<Response> {
 		if (!Array.isArray(packages) || !packages.every((p) => typeof p === "string" && /^[a-z0-9][a-z0-9._-]*$/.test(p))) {
 			return json({ error: "packages must be an array of registry package names" }, 400);
 		}
-		const run = await withVm(id, deadline, async (vm) => (await vm.software.list()).map((s) => s.packageName), { software: packages });
-		return json({ id, gen: run.head.gen, software: run.head.software, installed: run.result });
+		const run = await withVm(id, deadline, async (vm) => (await vm.software.list()).map((s) => s.packageName), { software: packages, durable });
+		return json({ id, ...(await saved(run, durable)), software: packages, installed: run.result });
 	}
 	if (action === "ls" && request.method === "GET") {
-		const run = await withVm(id, deadline, (vm) => vm.filesystem.readdirRecursive(guestPath));
-		return json({ id, gen: run.head.gen, entries: run.result });
+		const run = await withVm(id, deadline, (vm) => vm.filesystem.readdirRecursive(guestPath), { durable });
+		return json({ id, ...(await saved(run, durable)), entries: run.result });
 	}
 	return json({ error: "method not allowed" }, 405);
 }
@@ -129,7 +134,7 @@ function exec(
 
 // Newline-delimited JSON: {"stdout": "..."} and {"stderr": "..."} lines as
 // output arrives, then one {"exit": {...}} or {"error": "..."} line.
-function streamExec(id: string, body: ExecBody, deadline: number): Response {
+function streamExec(id: string, body: ExecBody, deadline: number, durable: boolean): Response {
 	const encoder = new TextEncoder();
 	const decoder = { stdout: new TextDecoder(), stderr: new TextDecoder() };
 	const stream = new ReadableStream<Uint8Array>({
@@ -144,8 +149,9 @@ function streamExec(id: string, body: ExecBody, deadline: number): Response {
 						(c) => send({ stdout: decoder.stdout.decode(c, { stream: true }) }),
 						(c) => send({ stderr: decoder.stderr.decode(c, { stream: true }) }),
 					),
+					{ durable },
 				);
-				send({ exit: { exitCode: run.result.exitCode, outcome: run.result.outcome, gen: run.head.gen, timings: run.timings } });
+				send({ exit: { exitCode: run.result.exitCode, outcome: run.result.outcome, ...(await saved(run, durable)), timings: run.timings } });
 			} catch (error) {
 				send({ error: (error as Error).message });
 			}
@@ -156,6 +162,11 @@ function streamExec(id: string, body: ExecBody, deadline: number): Response {
 }
 
 // The API token opens everything; Vercel Cron's CRON_SECRET opens only /gc.
+// The generation a durable request saved; omitted when the save is still running.
+async function saved(run: { persisted: Promise<{ gen: number }> }, durable: boolean) {
+	return durable ? { gen: (await run.persisted).gen } : {};
+}
+
 function authorized(request: Request, path: string): boolean {
 	const given = Buffer.from(request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "");
 	const matches = (expected: string | undefined) =>

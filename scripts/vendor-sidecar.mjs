@@ -1,11 +1,11 @@
 // Fetch the agentOS sidecar for linux x64 at the exact version of the
 // installed @rivet-dev/agentos, verify it against the checksums that package
-// ships, and store it gzipped in vendor/ for the function bundle.
+// ships, and store it zstd-compressed in vendor/ for the function bundle.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { constants, zstdCompressSync } from "node:zlib";
 
 const TARGET = "x86_64-unknown-linux-gnu";
 const pkgDir = join(process.cwd(), "node_modules", "@rivet-dev", "agentos");
@@ -35,7 +35,19 @@ const sha256 = createHash("sha256").update(binary).digest("hex");
 if (sha256 !== asset.sha256 || binary.length !== asset.size) {
 	throw new Error(`sidecar ${version} checksum mismatch: expected ${asset.sha256}, got ${sha256}`);
 }
+await rm(vendor, { recursive: true, force: true });
 await mkdir(vendor, { recursive: true });
-await writeFile(join(vendor, "agentos-sidecar.gz"), gzipSync(binary, { level: 6 }));
+// Independently compressed parts, so a new instance can decompress them in
+// parallel on every core.
+const PARTS = 8;
+const partSize = Math.ceil(binary.length / PARTS);
+const parts = [];
+for (let i = 0; i < PARTS; i++) {
+	const data = binary.subarray(i * partSize, (i + 1) * partSize);
+	const file = `agentos-sidecar.${i}.zst`;
+	await writeFile(join(vendor, file), zstdCompressSync(data, { params: { [constants.ZSTD_c_compressionLevel]: 19 } }));
+	parts.push({ file, offset: i * partSize, size: data.length });
+}
+await writeFile(join(vendor, "agentos-sidecar.json"), JSON.stringify({ size: binary.length, parts }));
 await writeFile(shaFile, `${sha256}\n`);
 console.log(`[vendor-sidecar] vendored sidecar ${version} (${binary.length} bytes)`);

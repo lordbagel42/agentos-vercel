@@ -9,6 +9,16 @@
 			"includeFiles": "{vendor/**,node_modules/@rivet-dev/agentos/dist/default-software/**}"
 		}
 	},
-	"crons": [{ "path": "/gc", "schedule": "17 9 * * *" }],
-	"rewrites": [{ "source": "/(.*)", "destination": "/api" }]
+	"crons": [
+		{
+			"path": "/gc",
+			"schedule": "17 9 * * *"
+		}
+	],
+	"rewrites": [
+		{
+			"source": "/(.*)",
+			"destination": "/api"
+		}
+	]
 }

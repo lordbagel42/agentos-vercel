@@ -106,24 +106,49 @@ export async function acquire(id: string, waitMs = 10_000): Promise<Lease> {
 	}
 }
 
-// Release the lease, publishing `snapshot` as the next generation when the
-// run changed the VM. Fails if the lease was lost, in which case nothing the
-// run did becomes visible.
-export async function release(lease: Lease, snapshot: string | null): Promise<Head> {
+// Take the lease again from the head this instance last wrote. One
+// conditional write proves nobody changed the VM since, so a VM kept alive in
+// memory is current. Returns null when the head moved on.
+export async function reacquire(id: string, head: Head, etag: string): Promise<Lease | null> {
+	const holder = randomUUID();
+	const now = Date.now();
+	const next = { ...head, lease: { holder, until: now + LEASE_MS }, updatedAt: new Date(now).toISOString() };
+	const newEtag = await swapHead(id, next, etag);
+	return newEtag ? { vmId: id, holder, head: { ...next, writer: "" }, etag: newEtag, created: false } : null;
+}
+
+// Write the head that `etag` names, as its current lease holder: publish
+// `snapshot` as the next generation when it is set, and either renew the
+// lease (`keep`) or release it. Throws when the lease was lost, in which case
+// nothing becomes visible.
+export async function commit(
+	id: string,
+	base: Head,
+	etag: string,
+	snapshot: string | null,
+	keep: boolean,
+): Promise<{ head: Head; etag: string }> {
+	const now = Date.now();
 	const head = {
-		...lease.head,
-		gen: snapshot ? lease.head.gen + 1 : lease.head.gen,
-		snapshot: snapshot ?? lease.head.snapshot,
-		lease: null,
-		updatedAt: new Date().toISOString(),
+		...base,
+		gen: snapshot ? base.gen + 1 : base.gen,
+		snapshot: snapshot ?? base.snapshot,
+		lease: keep && base.lease ? { holder: base.lease.holder, until: now + LEASE_MS } : null,
+		updatedAt: new Date(now).toISOString(),
 	};
-	const etag = await swapHead(lease.vmId, head, lease.etag);
-	if (!etag) throw new Error(`lost the lease on VM ${lease.vmId}; this run's changes were not published`);
-	if (snapshot && lease.head.snapshot) {
-		const old = SNAPSHOT_FILES.map((f) => snapshotPath(lease.vmId, lease.head.snapshot as string, f));
-		await del(old).catch((error: Error) => console.error(`[vm-store] delete old snapshot of ${lease.vmId}:`, error));
+	const newEtag = await swapHead(id, head, etag);
+	if (!newEtag) throw new Error(`lost the lease on VM ${id}; this run's changes were not published`);
+	if (snapshot && base.snapshot) {
+		// The old snapshot is unreferenced now; GC removes it if this fails.
+		const old = SNAPSHOT_FILES.map((f) => snapshotPath(id, base.snapshot as string, f));
+		del(old).catch((error: Error) => console.error(`[vm-store] delete old snapshot of ${id}:`, error));
 	}
-	return { ...head, writer: "" };
+	return { head: { ...head, writer: "" }, etag: newEtag };
+}
+
+// Release the lease, publishing `snapshot` when it is set.
+export async function release(lease: Lease, snapshot: string | null): Promise<{ head: Head; etag: string }> {
+	return commit(lease.vmId, lease.head, lease.etag, snapshot, false);
 }
 
 // Delete everything the VM owns, while holding its lease. The head goes last,

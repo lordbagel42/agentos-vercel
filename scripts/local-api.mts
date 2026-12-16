@@ -8,3 +8,6 @@ await show("put", await PUT(new Request(base + "/files/home/agentos/proj/x.js", 
 await show("exec2", await POST(new Request(base + "/exec", { method: "POST", headers: auth, body: JSON.stringify({ command: "node /home/agentos/proj/x.js && cat /home/agentos/a.txt" }) })));
 await show("get", await GET(new Request(base + "/files/home/agentos/a.txt", { headers: auth })));
 await show("status", await GET(new Request(base, { headers: auth })));
+// Live VMs keep the process running; exit once the saves are done.
+await new Promise((r) => setTimeout(r, 3000));
+process.exit(0);
