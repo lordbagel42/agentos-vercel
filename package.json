@@ -1,0 +1,19 @@
+{
+	"name": "agentos-vercel",
+	"private": true,
+	"type": "module",
+	"engines": { "node": "24.x" },
+	"scripts": {
+		"build": "node scripts/vendor-sidecar.mjs",
+		"check-types": "tsc --noEmit"
+	},
+	"dependencies": {
+		"@rivet-dev/agentos": "0.5.0-rc.7",
+		"@vercel/blob": "2.9.0"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"tsx": "^4.23.16",
+		"typescript": "^5.9.3"
+	}
+}
