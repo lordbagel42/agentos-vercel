@@ -156,7 +156,8 @@ function streamExec(id: string, body: ExecBody, deadline: number, durable: boole
 					),
 					{ durable },
 				);
-				send({ exit: { exitCode: run.result.exitCode, outcome: run.result.outcome, ...(await saved(run, durable)), timings: run.timings } });
+				const { exitCode, outcome, error } = run.result;
+				send({ exit: { exitCode, outcome, error, ...(await saved(run, durable)), timings: run.timings } });
 			} catch (error) {
 				send({ error: (error as Error).message });
 			}
